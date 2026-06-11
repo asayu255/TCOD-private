@@ -14,11 +14,14 @@ from trinity.common.workflows.envs.TCOD.alfworld.utils import (
     HISTORY_LENGTH,
     parse_action,
     format_observation,
+    serialize_facts,
+    unwrap_info_value,
     _extract_task,
     _format_history,
     _create_alfworld_env,
     _create_alfworld_env_with_checkpoint,
 )
+from trinity.diagnostics.logger import EpisodeDiagAccumulator
 
 
 @WORKFLOWS.register_module("TCOD_b2f_alfworld_workflow")
@@ -56,6 +59,12 @@ class TCOD_b2f_alfworld_workflow(Workflow):
         self.checkpoint_strategy = task.workflow_args.get("checkpoint_strategy", "linear")
         self.checkpoint_steps = task.workflow_args.get("checkpoint_steps", 5)
         self.total_steps = task.workflow_args.get("total_steps", 200)
+
+        # Diagnostic logging (OMAD phase-1); disabled unless diag_log_dir is set
+        self.diag_log_dir = task.workflow_args.get("diag_log_dir")
+        self.diag_log_facts = task.workflow_args.get("diag_log_facts", True)
+        self.diag_log_prompts = task.workflow_args.get("diag_log_prompts", True)
+        self.diag_policy_tag = task.workflow_args.get("diag_policy_tag", "student")
 
         self._current_training_step = 0
         self._total_training_steps = 0
@@ -106,9 +115,10 @@ class TCOD_b2f_alfworld_workflow(Workflow):
         return []
 
     async def run_async(self) -> List[Experience]:
+        request_facts = self.diag_log_dir is not None and self.diag_log_facts
         # If this is an eval task, always use normal _run_episode (no checkpoint)
         if self.is_eval:
-            env = _create_alfworld_env(self.task_desc)
+            env = _create_alfworld_env(self.task_desc, request_facts=request_facts)
             try:
                 return await self._run_episode(env)
             finally:
@@ -143,9 +153,11 @@ class TCOD_b2f_alfworld_workflow(Workflow):
                 task_description,
                 current_step,
                 replay_done,
+                replay_records,
             ) = (
                 _create_alfworld_env_with_checkpoint(
-                    game_file_path, predefined_actions, effective_checkpoint_step
+                    game_file_path, predefined_actions, effective_checkpoint_step,
+                    request_facts=request_facts,
                 )
             )
             try:
@@ -153,14 +165,35 @@ class TCOD_b2f_alfworld_workflow(Workflow):
                     self._env_done = True
                     self._env_rounds = current_step
                     self._final_reward = 1.0
+                    # Zero-policy-turn episode record (expert prefix solved the task)
+                    diag_acc = EpisodeDiagAccumulator(
+                        self.diag_log_dir,
+                        policy_tag=self.diag_policy_tag,
+                        workflow="tcod_b2f",
+                        batch_id=getattr(self.task, "batch_id", None),
+                        is_eval=self.is_eval,
+                        game_file=self.task_desc,
+                        max_env_steps=self.max_env_steps,
+                        temperature=self.temperature,
+                        checkpoint_step=current_step,
+                        replay_prefix=replay_records,
+                    )
+                    diag_acc.finalize_empty(
+                        final_reward=1.0,
+                        env_done=True,
+                        env_rounds=current_step,
+                        won=unwrap_info_value(info.get("won")),
+                        lost=unwrap_info_value(info.get("lost")),
+                    )
                     return []
                 return await self._run_episode_from_checkpoint(
-                    env, observation, info, history, task_description, current_step
+                    env, observation, info, history, task_description, current_step,
+                    replay_records=replay_records,
                 )
             finally:
                 env.close()
         else:
-            env = _create_alfworld_env(game_file_path)
+            env = _create_alfworld_env(game_file_path, request_facts=request_facts)
             try:
                 return await self._run_episode(env)
             finally:
@@ -175,6 +208,18 @@ class TCOD_b2f_alfworld_workflow(Workflow):
         history: List[str] = []
         memory = self.format_messages()
         turn_responses: List[Experience] = []
+
+        diag_acc = EpisodeDiagAccumulator(
+            self.diag_log_dir,
+            policy_tag=self.diag_policy_tag,
+            workflow="tcod_b2f",
+            batch_id=getattr(self.task, "batch_id", None),
+            is_eval=self.is_eval,
+            game_file=self.task_desc,
+            max_env_steps=self.max_env_steps,
+            temperature=self.temperature,
+            checkpoint_step=0,
+        )
 
         kwargs = {**self.rollout_args, "n": 1}
         if kwargs.get("logprobs") is None:
@@ -226,7 +271,20 @@ class TCOD_b2f_alfworld_workflow(Workflow):
 
             action = parse_action(response_text)
             history.append(_format_history(format_obs, r + 1, action))
+            diag_facts = (
+                serialize_facts(info.get("facts")) if diag_acc.enabled else None
+            )
             observation, reward, done, info = env.step(action)
+            diag_acc.record_turn(
+                turn_index=len(turn_responses) - 1,
+                observation=format_obs,
+                admissible_commands=admissible_commands,
+                response_text=response_text,
+                action_raw=action,
+                next_observation=format_observation(str(observation)),
+                facts=diag_facts,
+                user_content=user_content if self.diag_log_prompts else None,
+            )
             if done:
                 self._env_done = True
                 self._env_rounds = r + 1
@@ -263,6 +321,9 @@ class TCOD_b2f_alfworld_workflow(Workflow):
 
             kl_sum = (student_resp_logprobs - teacher_resp_logprobs).sum().item()
             per_turn_kl_sums.append(kl_sum)
+            response.metrics["turn_kl_sum"] = kl_sum
+            response.metrics["turn_response_tokens"] = float(len(student_resp_logprobs))
+            diag_acc.set_turn_kl(i, kl_sum, len(student_resp_logprobs))
 
         trajectory_kl_divergence = sum(per_turn_kl_sums)
 
@@ -283,10 +344,19 @@ class TCOD_b2f_alfworld_workflow(Workflow):
             last_response.metrics["env_done"] = 1.0 if self._env_done else 0.0
             last_response.metrics["kl_divergence"] = trajectory_kl_divergence
 
+        diag_acc.finalize(
+            final_reward=getattr(self, "_final_reward", 0.0),
+            env_done=self._env_done,
+            env_rounds=self._env_rounds,
+            won=unwrap_info_value(info.get("won")),
+            lost=unwrap_info_value(info.get("lost")),
+        )
+
         return turn_responses
 
     async def _run_episode_from_checkpoint(
-        self, env, observation, info, history: List[str], task_description: str, start_step: int
+        self, env, observation, info, history: List[str], task_description: str, start_step: int,
+        replay_records: Optional[List[dict]] = None,
     ) -> List[Experience]:
         """Run episode from a checkpoint with predefined history."""
         self._env_done = False
@@ -294,6 +364,19 @@ class TCOD_b2f_alfworld_workflow(Workflow):
 
         memory = self.format_messages()
         turn_responses: List[Experience] = []
+
+        diag_acc = EpisodeDiagAccumulator(
+            self.diag_log_dir,
+            policy_tag=self.diag_policy_tag,
+            workflow="tcod_b2f",
+            batch_id=getattr(self.task, "batch_id", None),
+            is_eval=self.is_eval,
+            game_file=self.task_desc,
+            max_env_steps=self.max_env_steps,
+            temperature=self.temperature,
+            checkpoint_step=start_step,
+            replay_prefix=replay_records,
+        )
 
         kwargs = {**self.rollout_args, "n": 1}
         if kwargs.get("logprobs") is None:
@@ -345,7 +428,20 @@ class TCOD_b2f_alfworld_workflow(Workflow):
 
             action = parse_action(response_text)
             history.append(_format_history(format_obs, r + 1, action))
+            diag_facts = (
+                serialize_facts(info.get("facts")) if diag_acc.enabled else None
+            )
             observation, reward, done, info = env.step(action)
+            diag_acc.record_turn(
+                turn_index=len(turn_responses) - 1,
+                observation=format_obs,
+                admissible_commands=admissible_commands,
+                response_text=response_text,
+                action_raw=action,
+                next_observation=format_observation(str(observation)),
+                facts=diag_facts,
+                user_content=user_content if self.diag_log_prompts else None,
+            )
             if done:
                 self._env_done = True
                 self._env_rounds = r + 1
@@ -382,6 +478,9 @@ class TCOD_b2f_alfworld_workflow(Workflow):
 
             kl_sum = (student_resp_logprobs - teacher_resp_logprobs).sum().item()
             per_turn_kl_sums.append(kl_sum)
+            response.metrics["turn_kl_sum"] = kl_sum
+            response.metrics["turn_response_tokens"] = float(len(student_resp_logprobs))
+            diag_acc.set_turn_kl(i, kl_sum, len(student_resp_logprobs))
 
         trajectory_kl_divergence = sum(per_turn_kl_sums)
         total_expert_actions = len(self.raw_task.get("actions", []))
@@ -398,5 +497,13 @@ class TCOD_b2f_alfworld_workflow(Workflow):
             last_response.metrics["env_rounds"] = self._env_rounds
             last_response.metrics["env_done"] = 1.0 if self._env_done else 0.0
             last_response.metrics["kl_divergence"] = trajectory_kl_divergence
+
+        diag_acc.finalize(
+            final_reward=getattr(self, "_final_reward", 0.0),
+            env_done=self._env_done,
+            env_rounds=self._env_rounds,
+            won=unwrap_info_value(info.get("won")),
+            lost=unwrap_info_value(info.get("lost")),
+        )
 
         return turn_responses

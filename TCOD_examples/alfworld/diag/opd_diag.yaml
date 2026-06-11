@@ -1,0 +1,105 @@
+# Vanilla OPD training run with OMAD phase-1 diagnostic logging.
+# Identical to ../opd.yaml except for workflow_args.diag_* keys.
+project: "ALFWORLD_TCOD"
+name: "alfworld_opd_diag"
+checkpoint_root_dir: ./checkpoints
+continue_from_checkpoint: false
+
+algorithm:
+  sample_strategy: staleness_control
+  sample_strategy_args:
+    max_staleness: 2
+  algorithm_type: on_policy_distill
+  advantage_fn: multi_turn_opd
+  repeat_times: 1
+  advantage_fn_args:
+    kl_coef: 1.0
+  optimizer:
+    lr: 1e-6
+
+model:
+  # Student model
+  model_path: Qwen/Qwen2.5-3B-Instruct
+  max_prompt_tokens: 10240
+  max_response_tokens: 512
+
+cluster:
+  node_num: 1
+  gpu_per_node: 8
+
+buffer:
+  total_steps: 250
+  batch_size: 16
+  train_batch_size: 64
+  explorer_input:
+    taskset:
+      name: alfworld
+      storage_type: file
+      path: /path/to/alfworld_data/train_expert.jsonl
+      split: train
+      format:
+        prompt_key: 'game_file'
+      rollout_args:
+        temperature: 1.0
+        # Required by OPD workflow to compute student-teacher token logprob gap
+        logprobs: 0
+      workflow_args:
+        max_env_steps: 30
+        # --- OMAD diagnostics ---
+        # MUST be an absolute path on a filesystem shared across all nodes.
+        diag_log_dir: /abs/shared/path/diag_logs/opd_student
+        diag_log_facts: true       # L5 gold state (textworld facts)
+        diag_log_prompts: true     # store rendered per-turn prompts (L1 source)
+        diag_policy_tag: student
+    default_workflow_type: 'OPD_alfworld_workflow'
+  trainer_input:
+    experience_buffer:
+      name: alfworld_opd_diag_buffer
+      storage_type: queue
+      path: 'sqlite:///alfworld_opd_diag_buffer.db'
+
+explorer:
+  eval_interval: 5
+  runner_per_model: 8
+  max_timeout: 3600
+  rollout_model:
+    engine_num: 2
+    tensor_parallel_size: 2
+    enable_prefix_caching: false
+    enforce_eager: true
+    dtype: bfloat16
+    seed: 42
+    gpu_memory_utilization: 0.7
+    enable_chunked_prefill: true
+  auxiliary_models:
+    # Teacher model
+    - model_path: /path/to/teacher
+      engine_num: 1
+      tensor_parallel_size: 2
+      enable_prefix_caching: false
+      enforce_eager: true
+      dtype: bfloat16
+      seed: 42
+      max_model_len: 20480
+      max_prompt_tokens: 16384
+      max_response_tokens: 512
+  env_vars:
+    TMPDIR: /dev/shm/tmp
+    RAY_TMPDIR: /dev/shm/ray_tmp
+
+synchronizer:
+  sync_method: 'nccl'
+  sync_style: 'dynamic_by_explorer'
+  sync_interval: 1
+  sync_timeout: 3600
+
+trainer:
+  total_steps: 250
+  save_interval: 250
+  grad_clip: 1.0
+  use_dynamic_bsz: true
+  max_token_len_per_gpu: 16384
+  ulysses_sequence_parallel_size: 2
+
+monitor:
+  monitor_type: wandb

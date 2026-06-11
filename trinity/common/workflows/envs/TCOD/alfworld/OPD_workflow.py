@@ -24,10 +24,13 @@ from trinity.common.workflows.envs.TCOD.alfworld.utils import (
     HISTORY_LENGTH,
     parse_action,
     format_observation,
+    serialize_facts,
+    unwrap_info_value,
     _extract_task,
     _format_history,
     _create_alfworld_env,
 )
+from trinity.diagnostics.logger import EpisodeDiagAccumulator
 
 @WORKFLOWS.register_module("OPD_alfworld_workflow")
 class OnPolicyDistillVerlAgentAlfworldWorkflow(Workflow):
@@ -74,6 +77,12 @@ class OnPolicyDistillVerlAgentAlfworldWorkflow(Workflow):
         self.max_env_steps = task.workflow_args.get("max_env_steps", 30)
         self.is_eval = task.is_eval
 
+        # Diagnostic logging (OMAD phase-1); disabled unless diag_log_dir is set
+        self.diag_log_dir = task.workflow_args.get("diag_log_dir")
+        self.diag_log_facts = task.workflow_args.get("diag_log_facts", True)
+        self.diag_log_prompts = task.workflow_args.get("diag_log_prompts", True)
+        self.diag_policy_tag = task.workflow_args.get("diag_policy_tag", "student")
+
     def reset(self, task: Task):
         """Reset the workflow with a new task.
 
@@ -111,7 +120,8 @@ class OnPolicyDistillVerlAgentAlfworldWorkflow(Workflow):
 
     async def run_async(self) -> List[Experience]:
         game_file_path = self.task_desc
-        env = _create_alfworld_env(game_file_path)
+        request_facts = self.diag_log_dir is not None and self.diag_log_facts
+        env = _create_alfworld_env(game_file_path, request_facts=request_facts)
         try:
             return await self._run_episode(env)
         finally:
@@ -126,6 +136,18 @@ class OnPolicyDistillVerlAgentAlfworldWorkflow(Workflow):
         history: List[str] = []
         memory = self.format_messages()
         turn_responses: List[Experience] = []
+
+        diag_acc = EpisodeDiagAccumulator(
+            self.diag_log_dir,
+            policy_tag=self.diag_policy_tag,
+            workflow="opd",
+            batch_id=getattr(self.task, "batch_id", None),
+            is_eval=self.is_eval,
+            game_file=self.task_desc,
+            max_env_steps=self.max_env_steps,
+            temperature=self.temperature,
+            checkpoint_step=0,
+        )
 
         kwargs = {**self.rollout_args, "n": 1}
         if kwargs.get("logprobs") is None:
@@ -178,7 +200,20 @@ class OnPolicyDistillVerlAgentAlfworldWorkflow(Workflow):
 
             action = parse_action(response_text)
             history.append(_format_history(format_obs, r + 1, action))
+            diag_facts = (
+                serialize_facts(info.get("facts")) if diag_acc.enabled else None
+            )
             observation, reward, done, info = env.step(action)
+            diag_acc.record_turn(
+                turn_index=r,
+                observation=format_obs,
+                admissible_commands=admissible_commands,
+                response_text=response_text,
+                action_raw=action,
+                next_observation=format_observation(str(observation)),
+                facts=diag_facts,
+                user_content=user_content if self.diag_log_prompts else None,
+            )
             if done:
                 self._env_done = True
                 self._env_rounds = r + 1
@@ -218,6 +253,9 @@ class OnPolicyDistillVerlAgentAlfworldWorkflow(Workflow):
 
             kl_sum = (student_resp_logprobs - teacher_resp_logprobs).sum().item()
             per_turn_kl_sums.append(kl_sum)
+            response.metrics["turn_kl_sum"] = kl_sum
+            response.metrics["turn_response_tokens"] = float(len(student_resp_logprobs))
+            diag_acc.set_turn_kl(i, kl_sum, len(student_resp_logprobs))
 
         # Trajectory-level metrics (computed once for the whole trajectory)
         trajectory_kl_divergence = sum(per_turn_kl_sums)
@@ -228,5 +266,13 @@ class OnPolicyDistillVerlAgentAlfworldWorkflow(Workflow):
             last_response.metrics["env_rounds"] = self._env_rounds
             last_response.metrics["env_done"] = 1.0 if self._env_done else 0.0
             last_response.metrics["kl_divergence"] = trajectory_kl_divergence
+
+        diag_acc.finalize(
+            final_reward=getattr(self, "_final_reward", 0.0),
+            env_done=self._env_done,
+            env_rounds=self._env_rounds,
+            won=unwrap_info_value(info.get("won")),
+            lost=unwrap_info_value(info.get("lost")),
+        )
 
         return turn_responses

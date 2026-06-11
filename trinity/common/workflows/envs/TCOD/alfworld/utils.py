@@ -52,8 +52,45 @@ def _format_history(observation: str, step_num: int, act: str) -> str:
     return MEMORY_FORMAT.format(step_num=step_num, obs=observation.strip(), act=act)
 
 
-def _create_alfworld_env(game_file_path: str):
-    """Create AlfWorld textworld environment."""
+def unwrap_info_value(value):
+    """Unwrap textworld.gym per-env list wrapping of info values."""
+    if isinstance(value, list) and len(value) == 1:
+        return value[0]
+    return value
+
+
+def serialize_facts(facts) -> "List[str] | None":
+    """Serialize textworld Proposition facts to sorted strings.
+
+    Returns None on any failure so diagnostic logging degrades gracefully
+    (L5 then falls back to the description+inventory proxy offline).
+    """
+    if facts is None:
+        return None
+    try:
+        # textworld.gym may wrap infos in a per-env list
+        if isinstance(facts, list) and len(facts) == 1 and isinstance(facts[0], list):
+            facts = facts[0]
+        serialized = []
+        for p in facts:
+            if isinstance(p, str):
+                serialized.append(p)
+            else:
+                args = ",".join(getattr(a, "name", str(a)) for a in p.arguments)
+                serialized.append(f"{p.name}({args})")
+        return sorted(serialized)
+    except Exception:
+        return None
+
+
+def _create_alfworld_env(game_file_path: str, request_facts: bool = False):
+    """Create AlfWorld textworld environment.
+
+    Args:
+        game_file_path: Path to the game file
+        request_facts: Also request symbolic facts / won / lost in EnvInfos
+            (used by diagnostic logging; default False keeps existing behavior)
+    """
     try:
         import textworld
         import textworld.gym
@@ -64,9 +101,19 @@ def _create_alfworld_env(game_file_path: str):
         )
 
         expert = AlfredExpert(expert_type=AlfredExpertType.HANDCODED)
-        request_infos = textworld.EnvInfos(
-            description=True, inventory=True, admissible_commands=True
-        )
+        if request_facts:
+            request_infos = textworld.EnvInfos(
+                description=True,
+                inventory=True,
+                admissible_commands=True,
+                facts=True,
+                won=True,
+                lost=True,
+            )
+        else:
+            request_infos = textworld.EnvInfos(
+                description=True, inventory=True, admissible_commands=True
+            )
         env_id = textworld.gym.register_game(
             game_file_path, request_infos, wrappers=[AlfredDemangler(), expert]
         )
@@ -79,7 +126,10 @@ def _create_alfworld_env(game_file_path: str):
 
 
 def _create_alfworld_env_with_checkpoint(
-    game_file_path: str, actions: List[str], checkpoint_step: int
+    game_file_path: str,
+    actions: List[str],
+    checkpoint_step: int,
+    request_facts: bool = False,
 ):
     """Create AlfWorld environment and execute actions up to checkpoint_step.
 
@@ -87,6 +137,7 @@ def _create_alfworld_env_with_checkpoint(
         game_file_path: Path to the game file
         actions: List of predefined expert actions
         checkpoint_step: Number of actions to execute before letting model take over
+        request_facts: Also request symbolic facts / won / lost in EnvInfos
 
     Returns:
         tuple: (
@@ -97,13 +148,15 @@ def _create_alfworld_env_with_checkpoint(
             task_description,
             current_step,
             done,
+            replay_records,  # list of {"observation", "action"} for replayed steps
         )
     """
-    env = _create_alfworld_env(game_file_path)
+    env = _create_alfworld_env(game_file_path, request_facts=request_facts)
     observation, info = env.reset()
 
     task_description = _extract_task(observation)
     history: List[str] = []
+    replay_records: List[dict] = []
 
     # Execute predefined actions up to checkpoint_step
     done = False
@@ -111,11 +164,12 @@ def _create_alfworld_env_with_checkpoint(
         action = actions[step]
         format_obs = format_observation(observation)
         history.append(_format_history(format_obs, step + 1, action))
+        replay_records.append({"observation": format_obs, "action": action})
         observation, reward, done, info = env.step(action)
 
         if done:
             # If task completes before checkpoint, return the final state
             break
 
-    return env, observation, info, history, task_description, len(history), done
+    return env, observation, info, history, task_description, len(history), done, replay_records
 
