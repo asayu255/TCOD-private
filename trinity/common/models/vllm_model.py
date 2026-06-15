@@ -43,6 +43,21 @@ class vLLMRolloutModel(BaseInferenceModel):
         if config.tensor_parallel_size != 1:
             os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
             os.environ["VLLM_RAY_BUNDLE_INDICES"] = config.bundle_indices
+        else:
+            # With tensor_parallel_size == 1 vLLM uses the "uni" executor whose
+            # engine-core runs in a separate process. That process would otherwise
+            # start its own local Ray instance and fail to resolve the detached
+            # "synchronizer" actor in WorkerExtension.init_process_group. Pin
+            # RAY_ADDRESS to the running cluster's GCS so the spawned process
+            # connects back to it instead.
+            try:
+                import ray
+
+                gcs_address = ray.get_runtime_context().gcs_address
+                if gcs_address:
+                    os.environ.setdefault("RAY_ADDRESS", gcs_address)
+            except Exception as e:  # pragma: no cover - best effort
+                self.logger.warning(f"Could not pin RAY_ADDRESS for uni executor: {e}")
         if self.vllm_version <= parse_version("0.11.0") and not vllm.envs.is_set("VLLM_USE_V1"):
             self.logger.info(f"Using vLLM v{int(config.use_v1)} engine")
             os.environ["VLLM_USE_V1"] = str(int(config.use_v1))
